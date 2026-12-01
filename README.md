@@ -41,7 +41,7 @@ npm install @fugood/whisper.node
 import { initWhisper } from '@fugood/whisper.node'
 
 const context = await initWhisper({
-  model: 'path/to/ggml-base.en.bin',
+  filePath: 'path/to/ggml-base.en.bin',
   useGpu: true,
 }, libVariant)
 
@@ -55,7 +55,7 @@ const { stop: stop1, promise: promise1 } = context.transcribeFile('audio1.wav', 
 const result1 = await promise1
 
 // transcribeData also returns { stop, promise }
-let audioBuffer // PCM 16-bit, mono, 16kHz
+let audioBuffer // PCM 16-bit, mono, 16kHz (see "Raw PCM input" below)
 const { stop: stop2, promise: promise2 } = context.transcribeData(audioBuffer, {
   language: 'en',
   temperature: 0.0,
@@ -75,6 +75,56 @@ const result2 = await promise2
 // Always release the context when done
 await context.release()
 ```
+
+`language` defaults to `'en'`; pass `'auto'` to detect it.
+
+#### Raw PCM input
+
+`transcribeData()` takes mono 16 kHz audio as signed 16-bit little-endian PCM (an `ArrayBuffer` or `Uint8Array` of the bytes, so a Node.js `Buffer` works, or an `Int16Array` of samples) or as a `Float32Array` of samples in -1..1. `ParakeetContext.transcribeData()`, `WhisperVadContext.detectSpeechData()` and VAD streams take the same inputs.
+
+```js
+const { promise } = context.transcribeData(float32Samples, options)
+const { result } = await promise
+```
+
+#### Short audio: `audioCtx`
+
+Whisper always encodes a 30 s window. For short clips, `audioCtx` shrinks the encoder context to speed things up, at some cost in accuracy: pass a fixed size (0 = model default, up to 1500 for stock models), or `'auto'` to fit it to the input length (~2 s of headroom, aligned to 64, at least 256, capped at the model's context). Any other value rejects the call.
+
+```js
+const { promise } = context.transcribeData(pcmBuffer, { audioCtx: 'auto' })
+```
+
+#### Decode quality signals and tokens
+
+Each segment carries `t0` / `t1` in ms, plus `noSpeechProb` and `avgLogprob` (the mean log probability of its tokens), signals to drop hallucinated text on silence or noise; pick thresholds for your model and audio. With `language: 'auto'`, `languageProb` is the probability of the detected language.
+
+`includeTokens: true` adds the segment's text tokens (a character split across tokens, common in CJK, comes with the token that completes it; the others get empty text). Their times, in ms like the segment's, need either `tokenTimestamps: true` (`t0` / `t1`) or a context created with `dtwAheadsPreset` (`tDtw`, aligned from the attention weights and more accurate; not available with flash attention, see `context.dtw`). Times that were not computed are -1.
+
+```js
+const context = await initWhisper({ filePath, dtwAheadsPreset: 'base.en' })
+const { promise } = context.transcribeFile('audio.wav', { includeTokens: true })
+const { segments } = await promise
+segments[0].tokens.forEach(({ text, p, tDtw }) => console.log(text, p, tDtw / 1000))
+```
+
+`dtwAheadsPreset` names the model the context loads (`tiny.en` ... `large-v3-turbo`), or `n-top-most` for other models, which uses all heads of the top `dtwNTop` text layers.
+
+The decoding can be tuned with `maxTokens` (a cap on the text tokens of a segment, which stops repetition loops on short clips), `singleSegment`, `noSpeechThold`, `logprobThold`, `entropyThold`, `suppressBlank` and `suppressNst`; see `TranscribeOptions` for what each one does.
+
+#### Pin the compute threads to CPU cores
+
+`cpu_mask` and `cpu_strict` place the `maxThreads` compute threads of a transcription on chosen cores. The names and the mask format are the same as in llama.node: hex with an optional `0x` prefix, bit N selects CPU N (`'0xfc'` is CPUs 2-7, `'0xC0'` is CPUs 6 and 7). An invalid mask rejects the call. With `cpu_strict: true`, each thread gets one CPU of the mask in order; otherwise the threads may run on any CPU in the mask.
+
+```js
+context.transcribeFile('audio.wav', { maxThreads: 2, cpu_mask: '0xC0', cpu_strict: true })
+```
+
+Give the mask at least `maxThreads` CPUs (and set `maxThreads`: its default is the number of CPUs, up to 8). ggml's compute threads busy-wait for each other, so more threads than CPUs to run them on make a job take many times longer.
+
+The options take effect on Linux and Windows. They are ignored on macOS, which has no thread affinity, and in the browser. They cannot be combined with `nProcessors > 1`. Without `cpu_mask`, transcription threads behave as before.
+
+With a context created with `dtwAheadsPreset`, the small alignment graph of the DTW token timestamps does not use that threadpool: for each decoding window it runs on ggml's default 4 threads, whatever `maxThreads` is. They inherit the mask, so they stay on the chosen cores, but `cpu_strict` does not place them one per core.
 
 ### NVIDIA Parakeet TDT
 
@@ -109,7 +159,7 @@ const { result, segments, isAborted } = await promise
 await parakeetContext.release()
 ```
 
-`transcribeData()` accepts raw signed 16-bit PCM as ArrayBuffer; raw audio must be mono at 16 kHz. Whisper-specific options (language, prompt, callbacks) are not supported, use `maxThreads` and `audioCtx` instead.
+`transcribeData()` accepts the same raw audio as `WhisperContext.transcribeData()` (PCM16 bytes or samples, or `Float32Array` samples); it must be mono at 16 kHz. Whisper-specific options (language, prompt, callbacks, tokens) are not supported, use `maxThreads` and a numeric `audioCtx` instead.
 
 ### Voice Activity Detection (VAD)
 
@@ -142,7 +192,7 @@ await stream.release()
 await vadContext.release() // also frees its streams
 ```
 
-**Note**: Audio data should be 16-bit PCM, mono, 16kHz format. The library expects ArrayBuffer containing raw audio data.
+**Note**: Audio data should be mono, 16 kHz: 16-bit PCM (`ArrayBuffer`, `Uint8Array` / `Buffer`, `Int16Array`) or float samples (`Float32Array`).
 
 VAD runs on [vad.cpp](https://github.com/mybigday/vad.cpp), always on the CPU (`useGpu` is ignored). Probabilities follow official Silero exactly; `samplesOverlap` is ignored and `negThreshold` is available.
 
@@ -276,7 +326,7 @@ when the browser supports `navigator.gpu`. VAD always runs on the CPU
 
 ### Snapdragon (Hexagon NPU) benchmark
 
-Pass `'snapdragon'` as the `libVariant` argument (e.g. `initWhisper({ model, useGpu: true }, 'snapdragon')`). The whisper model runs on the Hexagon NPU with flash attention always on.
+Pass `'snapdragon'` as the `libVariant` argument (e.g. `initWhisper({ filePath, useGpu: true }, 'snapdragon')`). The whisper model runs on the Hexagon NPU with flash attention always on.
 
 Benchmark on Qualcomm IQ-9075 (HTP = `snapdragon` variant, CPU = `default` variant):
 

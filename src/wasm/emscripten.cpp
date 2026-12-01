@@ -1,6 +1,7 @@
 #include "whisper.h"
 #include "parakeet.h"
 #include "vad.h"
+#include "../transcribe.hpp"
 
 #include <emscripten/bind.h>
 #include <emscripten/val.h>
@@ -10,7 +11,6 @@
 #include <map>
 #include <memory>
 #include <mutex>
-#include <sstream>
 #include <string>
 #include <thread>
 #include <vector>
@@ -225,10 +225,32 @@ whisper_full_params create_full_params(const val & options) {
     params.temperature_inc = get_float(options, "temperatureInc", params.temperature_inc);
     params.beam_search.beam_size = get_int(options, "beamSize", params.beam_search.beam_size);
     params.greedy.best_of = get_int(options, "bestOf", params.greedy.best_of);
+    params.max_tokens = std::max(0, get_int(options, "maxTokens", params.max_tokens));
+    params.single_segment = get_bool(options, "singleSegment", params.single_segment);
+    params.no_speech_thold = get_float(options, "noSpeechThold", params.no_speech_thold);
+    params.logprob_thold = get_float(options, "logprobThold", params.logprob_thold);
+    params.entropy_thold = get_float(options, "entropyThold", params.entropy_thold);
+    params.suppress_blank = get_bool(options, "suppressBlank", params.suppress_blank);
+    params.suppress_nst = get_bool(options, "suppressNst", params.suppress_nst);
+    // cpu_mask / cpu_strict: threads have no affinity in the browser
 
     params.n_threads = clamp_thread_count(params.n_threads);
 
     return params;
+}
+
+// audioCtx: a non-negative integer (0 = model default) or 'auto' (auto_fit:
+// resolved against the input length). False for any other value.
+bool parse_audio_ctx(const val & options, whisper_full_params & params, bool & auto_fit) {
+    if (!has_property(options, "audioCtx")) {
+        return true;
+    }
+    val value = options["audioCtx"];
+    if (value.isString()) {
+        auto_fit = value.as<std::string>() == "auto";
+        return auto_fit;
+    }
+    return value.isNumber() && whisper_utils::audioCtxFromNumber(value.as<double>(), params.audio_ctx);
 }
 
 vad_segment_params create_vad_params(const val & options) {
@@ -284,40 +306,48 @@ val create_parakeet_transcribe_result(parakeet_context * ctx, bool aborted) {
     return result;
 }
 
-val create_segment(whisper_context * ctx, int index, bool tdrz_enable) {
-    const char * text_cur = whisper_full_get_segment_text(ctx, index);
-    std::string text = text_cur ? text_cur : "";
-
-    if (tdrz_enable && whisper_full_get_segment_speaker_turn_next(ctx, index)) {
-        text += " [SPEAKER_TURN]";
+// Texts are raw token bytes and may hold malformed UTF-8 (a segment cut inside
+// a character): the conversion to a JS string replaces it with U+FFFD.
+val create_segments(const std::vector<whisper_utils::SegmentData> & segments) {
+    val array = val::array();
+    for (const auto & segment : segments) {
+        val item = val::object();
+        item.set("text", segment.text);
+        item.set("t0", static_cast<double>(segment.t0));
+        item.set("t1", static_cast<double>(segment.t1));
+        item.set("noSpeechProb", segment.noSpeechProb);
+        item.set("avgLogprob", segment.avgLogprob);
+        if (segment.hasTokens) {
+            val tokens = val::array();
+            for (const auto & token : segment.tokens) {
+                val token_item = val::object();
+                token_item.set("id", token.id);
+                token_item.set("text", token.text);
+                token_item.set("p", token.p);
+                token_item.set("plog", token.plog);
+                token_item.set("t0", static_cast<double>(token.t0));
+                token_item.set("t1", static_cast<double>(token.t1));
+                token_item.set("tDtw", static_cast<double>(token.tDtw));
+                tokens.call<void>("push", token_item);
+            }
+            item.set("tokens", tokens);
+        }
+        array.call<void>("push", item);
     }
-
-    val segment = val::object();
-    segment.set("text", text);
-    segment.set("t0", whisper_full_get_segment_t0(ctx, index) * 10);
-    segment.set("t1", whisper_full_get_segment_t1(ctx, index) * 10);
-    return segment;
+    return array;
 }
 
-val create_transcribe_result(whisper_context * ctx, const std::string & text, bool aborted, bool tdrz_enable) {
+val create_transcribe_result(const whisper_utils::TranscribeResultData & data) {
     val result = ok();
-    result.set("result", text);
-    result.set("isAborted", aborted);
-
-    if (ctx) {
-        const int language_id = whisper_full_lang_id(ctx);
-        result.set("language", whisper_lang_str(language_id));
+    result.set("result", data.result);
+    result.set("isAborted", data.isAborted);
+    if (!data.language.empty()) {
+        result.set("language", data.language);
     }
-
-    val segments = val::array();
-    if (ctx && !aborted) {
-        const int n_segments = whisper_full_n_segments(ctx);
-        for (int i = 0; i < n_segments; ++i) {
-            segments.call<void>("push", create_segment(ctx, i, tdrz_enable));
-        }
+    if (data.languageProb >= 0.0f) {
+        result.set("languageProb", data.languageProb);
     }
-    result.set("segments", segments);
-
+    result.set("segments", create_segments(data.segments));
     return result;
 }
 
@@ -327,6 +357,7 @@ struct TranscribeCallbackContext {
     bool has_progress = false;
     bool has_new_segments = false;
     bool tdrz_enable = false;
+    bool include_tokens = false;
     int total_n_new = 0;
 
     TranscribeCallbackContext()
@@ -350,36 +381,25 @@ void new_segment_callback(whisper_context * ctx, whisper_state *, int n_new, voi
 
     context->total_n_new += n_new;
 
-    val segments = val::array();
     std::string text;
-    const int first = context->total_n_new - n_new;
-    for (int i = first; i < context->total_n_new; ++i) {
-        const char * text_cur = whisper_full_get_segment_text(ctx, i);
-        std::string segment_text = text_cur ? text_cur : "";
-
-        if (context->tdrz_enable && whisper_full_get_segment_speaker_turn_next(ctx, i)) {
-            segment_text += " [SPEAKER_TURN]";
-        }
-
-        text += segment_text;
-
-        val segment = val::object();
-        segment.set("text", segment_text);
-        segment.set("t0", whisper_full_get_segment_t0(ctx, i) * 10);
-        segment.set("t1", whisper_full_get_segment_t1(ctx, i) * 10);
-        segments.call<void>("push", segment);
-    }
+    const auto segments = whisper_utils::readSegments(
+        ctx, context->total_n_new - n_new, context->tdrz_enable, context->include_tokens, &text);
 
     val result = val::object();
     result.set("nNew", n_new);
     result.set("totalNNew", context->total_n_new);
     result.set("result", text);
-    result.set("segments", segments);
+    result.set("segments", create_segments(segments));
 
     context->on_new_segments(result);
 }
 
-val init_whisper(const std::string & model_path, bool use_gpu, bool use_flash_attn) {
+val init_whisper(
+    const std::string & model_path,
+    bool use_gpu,
+    bool use_flash_attn,
+    const std::string & dtw_aheads_preset,
+    int dtw_n_top) {
     if (model_path.empty()) {
         return error_result("Model path is required");
     }
@@ -388,6 +408,13 @@ val init_whisper(const std::string & model_path, bool use_gpu, bool use_flash_at
     params.use_gpu = use_gpu;
     params.gpu_device = 0;
     params.flash_attn = use_flash_attn;
+
+    // DTW token timestamps (tokens[].tDtw): the alignment heads of the model
+    if (!whisper_utils::applyDtwParams(params, dtw_aheads_preset, dtw_n_top)) {
+        return error_result("Unknown dtwAheadsPreset: " + dtw_aheads_preset);
+    }
+    // whisper.cpp turns DTW off when flash attention is on
+    const bool dtw = params.dtw_token_timestamps && !params.flash_attn;
 
     whisper_context * ctx = whisper_init_from_file_with_params(model_path.c_str(), params);
     if (!ctx) {
@@ -406,6 +433,7 @@ val init_whisper(const std::string & model_path, bool use_gpu, bool use_flash_at
     result.set("filePath", model_path);
     result.set("useGpu", use_gpu);
     result.set("useFlashAttn", use_flash_attn);
+    result.set("dtw", dtw);
     return result;
 }
 
@@ -501,9 +529,16 @@ val transcribe(int id, const val & audio, const val & options) {
         return error_result("Invalid whisper context");
     }
 
+    whisper_full_params params = create_full_params(options);
+    bool audio_ctx_auto = false;
+    if (!parse_audio_ctx(options, params, audio_ctx_auto)) {
+        return error_result(whisper_utils::kInvalidAudioCtx);
+    }
+    const bool include_tokens = get_bool(options, "includeTokens", false);
+
     std::vector<float> pcmf32 = copy_float32_array(audio);
     if (pcmf32.empty()) {
-        return create_transcribe_result(nullptr, "", false, false);
+        return create_transcribe_result(whisper_utils::TranscribeResultData());
     }
 
     std::lock_guard<std::mutex> lock(session->mutex);
@@ -511,7 +546,17 @@ val transcribe(int id, const val & audio, const val & options) {
         return error_result("Whisper context was destroyed");
     }
 
-    whisper_full_params params = create_full_params(options);
+    const int max_audio_ctx = whisper_model_n_audio_ctx(session->ctx);
+    if (audio_ctx_auto) {
+        params.audio_ctx = whisper_utils::fitAudioCtx(
+            whisper_utils::effectiveAudioSamples(
+                static_cast<int64_t>(pcmf32.size()), params.offset_ms, params.duration_ms),
+            max_audio_ctx);
+    } else if (params.audio_ctx > max_audio_ctx) {
+        return error_result(
+            "audioCtx must not exceed the model's audio context (" + std::to_string(max_audio_ctx) + ")");
+    }
+
     const int n_processors = std::max(1, get_int(options, "nProcessors", 1));
     std::string language = get_string(options, "language");
     std::string prompt = get_string(options, "prompt");
@@ -527,6 +572,7 @@ val transcribe(int id, const val & audio, const val & options) {
     callback_context.has_progress = has_property(options, "onProgress");
     callback_context.has_new_segments = has_property(options, "onNewSegments");
     callback_context.tdrz_enable = params.tdrz_enable;
+    callback_context.include_tokens = include_tokens;
 
     if (callback_context.has_progress) {
         callback_context.on_progress = options["onProgress"];
@@ -553,16 +599,8 @@ val transcribe(int id, const val & audio, const val & options) {
         return error_result("Transcription failed: " + std::to_string(result));
     }
 
-    std::stringstream text;
-    const int n_segments = whisper_full_n_segments(session->ctx);
-    for (int i = 0; i < n_segments; ++i) {
-        const char * segment_text = whisper_full_get_segment_text(session->ctx, i);
-        if (segment_text) {
-            text << segment_text;
-        }
-    }
-
-    return create_transcribe_result(session->ctx, text.str(), false, params.tdrz_enable);
+    return create_transcribe_result(
+        whisper_utils::readTranscribeResult(session->ctx, params.tdrz_enable, include_tokens, false));
 }
 
 val transcribe_parakeet(int id, const val & audio, const val & options) {

@@ -47,6 +47,24 @@ test('process.exit() from a progress callback during transcription', () => {
   )
 })
 
+test('process.exit() from a new segments callback after the decoding finished', () => {
+  expectCleanTeardown(
+    runChild(`
+      ${loadWhisper}
+      const { promise } = ctx.transcribe(samples + '/jfk.wav', {
+        onNewSegments: () => {
+          // Let whisper finish: the job then waits for this callback to return
+          const until = Date.now() + 500
+          while (Date.now() < until) {}
+          process.exit(0)
+        },
+      })
+      promise.catch(() => {})
+    `),
+    0,
+  )
+})
+
 test('releaseSync() in an exit handler', () => {
   expectCleanTeardown(runChild(`${loadWhisper}; process.on('exit', () => ctx.releaseSync()); process.exit(0)`), 0)
 })

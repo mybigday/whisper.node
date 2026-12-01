@@ -1,9 +1,35 @@
+/** Alignment heads for DTW token timestamps: the model the context loads, or `n-top-most` */
+export type DtwAheadsPreset =
+  | 'tiny.en'
+  | 'tiny'
+  | 'base.en'
+  | 'base'
+  | 'small.en'
+  | 'small'
+  | 'medium.en'
+  | 'medium'
+  | 'large-v1'
+  | 'large-v2'
+  | 'large-v3'
+  | 'large-v3-turbo'
+  | 'n-top-most'
+
 export interface NativeContextOptions {
   filePath: string,
   modelUrl?: string,
   /** Use flash attention. Always on when the model runs on the Hexagon NPU (snapdragon variant). */
   useFlashAttn?: boolean,
   useGpu?: boolean,
+  /**
+   * Compute DTW-aligned token timestamps (`tokens[].tDtw` with `includeTokens`), more
+   * accurate than `tokenTimestamps`, with the alignment heads of this model (Default: off).
+   * `n-top-most` uses all heads of the top `dtwNTop` text layers, for other models.
+   * Not available with flash attention (so not on the Hexagon NPU): see `WhisperContext.dtw`.
+   * An unknown preset fails the init.
+   */
+  dtwAheadsPreset?: DtwAheadsPreset,
+  /** Text layers used by the `n-top-most` preset (Default: all) */
+  dtwNTop?: number,
   maxModelBytes?: number,
 }
 
@@ -29,22 +55,91 @@ export interface NativeParakeetContextOptions {
 }
 
 export interface TranscribeOptions {
+  /** Spoken language code, or 'auto' to detect it (Default: 'en') */
   language?: string
+  /** Translate from source language to english (Default: false) */
   translate?: boolean
+  /** Number of threads to use during computation (Default: the number of CPUs, up to 8) */
   maxThreads?: number
+  /**
+   * CPU affinity mask for the compute threads, as in llama.node's cpu_mask: hex with an
+   * optional 0x prefix, bit N = CPU N (e.g. '0xfc' for CPUs 2-7, '0xC0' for CPUs 6 and 7).
+   * The job then runs on a ggml threadpool of maxThreads threads placed on these CPUs.
+   * Give the mask at least maxThreads CPUs: the compute threads busy-wait, so more
+   * of them than CPUs make the job take many times longer.
+   * Linux and Windows only: ignored on macOS, which has no thread affinity, and in the
+   * browser. Not supported with nProcessors > 1. An invalid mask rejects the call.
+   * With dtwAheadsPreset, the alignment graph of the DTW token timestamps does
+   * not use that threadpool: it runs on ggml's default 4 threads, which stay on
+   * these CPUs but follow neither maxThreads nor cpu_strict.
+   */
+  cpu_mask?: string
+  /** Strict CPU placement: one compute thread per CPU of cpu_mask, in order (Default: false). Requires cpu_mask. */
+  cpu_strict?: boolean
+  /** Maximum number of text context tokens to store */
   maxContext?: number
+  /** Maximum segment length in characters */
   maxLen?: number
+  /** Enable token-level timestamps */
   tokenTimestamps?: boolean
+  /** Enable tinydiarize (requires a tdrz model) */
   tdrzEnable?: boolean
+  /** Word timestamp probability threshold */
   wordThold?: number
+  /** Time offset in milliseconds */
   offset?: number
+  /** Duration of audio to process in milliseconds */
   duration?: number
+  /**
+   * Encoder audio context size (whisper.cpp `audio_ctx`). A smaller context
+   * encodes less than the model's full 30 s window, which is faster for short
+   * audio at some cost in accuracy.
+   * - number: fixed size, a non-negative integer (0 = model default, the
+   *   default). Must not exceed the model's audio context (1500 for stock models).
+   * - 'auto': fit to the input length (after `offset`/`duration`), with ~2 s
+   *   of headroom, aligned to 64, at least 256 and capped at the model's
+   *   audio context.
+   *
+   * Any other value rejects the call.
+   */
+  audioCtx?: number | 'auto'
+  /** Initial decoding temperature */
   temperature?: number
+  /** Temperature fallback increment applied between decoding retries */
   temperatureInc?: number
+  /** Beam size for beam search */
   beamSize?: number
+  /** Number of best candidates to keep */
   bestOf?: number
+  /** Maximum number of text tokens per segment, 0 for no limit (Default: 0). A cap proportional to the audio length stops repetition loops early. */
+  maxTokens?: number
+  /** No timestamp-based splits: one segment per 30-second decoding window, so longer audio still gives several (Default: false) */
+  singleSegment?: boolean
+  /**
+   * A segment whose no-speech probability is above this, and whose average log
+   * probability is below `logprobThold`, is treated as silence and skipped (Default: 0.6)
+   */
+  noSpeechThold?: number
+  /** Retry with a higher temperature when the average log probability is below this (Default: -1) */
+  logprobThold?: number
+  /**
+   * Retry with a higher temperature when a result longer than 32 tokens has a token
+   * entropy below this, i.e. it repeats itself; higher catches more repetition, 0 turns the check off (Default: 2.4)
+   */
+  entropyThold?: number
+  /** Suppress blank outputs at the beginning of sampling (Default: true) */
+  suppressBlank?: boolean
+  /** Suppress non-speech tokens such as [MUSIC] or ♪ (Default: false) */
+  suppressNst?: boolean
+  /** Initial Prompt */
   prompt?: string
+  /** Number of processors to use for parallel processing with whisper_full_parallel (Default: 1 to use whisper_full) */
   nProcessors?: number
+  /**
+   * Add each segment's text tokens (`segments[].tokens`) to the result (Default: false).
+   * Token times need `tokenTimestamps` (t0 / t1) or a context initialized with DTW (tDtw).
+   */
+  includeTokens?: boolean
   /**
    * Progress callback, the progress is between 0 and 100
    */
@@ -69,13 +164,42 @@ export interface ParakeetTranscribeOptions {
   audioCtx?: number
 }
 
+/** A text token of a Whisper result (special and timestamp tokens are left out) */
+export interface TranscribeToken {
+  id: number
+  /**
+   * Text of the token. A character split across tokens (common in CJK) comes with
+   * the token that completes it, earlier ones have empty text; the texts of a
+   * segment's tokens add up to its text.
+   */
+  text: string
+  /** Probability of the token */
+  p: number
+  /** Log probability of the token */
+  plog: number
+  /** Start / end in ms (as the segment's t0 / t1) with `tokenTimestamps`, else -1 */
+  t0: number
+  t1: number
+  /** DTW-aligned time in ms when the context uses DTW (`dtwAheadsPreset`), else -1 */
+  tDtw: number
+}
+
 export interface TranscribeResult {
   language?: string
+  /** Whisper: probability of the language when it was auto-detected (`language: 'auto'`) */
+  languageProb?: number
   result: string
+  /** Segments, t0 / t1 in ms */
   segments: Array<{
     text: string
     t0: number
     t1: number
+    /** Whisper: probability that the segment's audio window has no speech */
+    noSpeechProb?: number
+    /** Whisper: mean log probability of the segment's text tokens (low values suggest hallucination) */
+    avgLogprob?: number
+    /** Whisper with `includeTokens` */
+    tokens?: TranscribeToken[]
   }>
   /**
    * True when the job was interrupted by stop() or release(); `result` and
@@ -83,6 +207,9 @@ export interface TranscribeResult {
    */
   isAborted: boolean
 }
+
+/** Raw 16 kHz mono audio: signed 16-bit PCM as an `ArrayBuffer` / `Uint8Array` (so a `Buffer` too) of its bytes or an `Int16Array` of samples, or a `Float32Array` of samples in -1..1 */
+export type AudioData = ArrayBuffer | Uint8Array | Int16Array | Float32Array
 
 export interface VadOptions {
   /** Probability threshold to consider as speech (Default: 0.5) */
@@ -133,7 +260,7 @@ export interface WhisperVadStream {
    * became available, in order: probability `i` of the stream covers samples
    * `[i * hopSamples, (i + 1) * hopSamples)`.
    */
-  push(audio: ArrayBuffer | Uint8Array | Int16Array | Float32Array): Promise<number[]>
+  push(audio: AudioData): Promise<number[]>
   /** End of audio: resolves with the probabilities still pending (a partial hop is zero padded). */
   flush(): Promise<number[]>
   /** Clear the model state and buffered audio to start a new audio stream. */
@@ -153,6 +280,8 @@ export interface BenchResult {
 
 export interface WhisperContext {
   new (options: NativeContextOptions): WhisperContext
+  /** Whether DTW token timestamps are computed (`dtwAheadsPreset`, off with flash attention) */
+  readonly dtw: boolean
   transcribe(
     filePath: string,
     options?: TranscribeOptions,
@@ -167,8 +296,9 @@ export interface WhisperContext {
     stop: () => Promise<void>
     promise: Promise<TranscribeResult>
   }
+  /** Transcribe raw audio data (mono, 16 kHz), see `AudioData` */
   transcribeData(
-    audioData: ArrayBuffer,
+    audioData: AudioData,
     options?: TranscribeOptions,
   ): {
     stop: () => Promise<void>
@@ -210,8 +340,9 @@ export interface ParakeetContext {
     stop: () => Promise<void>
     promise: Promise<TranscribeResult>
   }
+  /** Transcribe raw audio data (mono, 16 kHz), see `AudioData` */
   transcribeData(
-    audioData: ArrayBuffer,
+    audioData: AudioData,
     options?: ParakeetTranscribeOptions,
   ): {
     stop: () => Promise<void>
@@ -247,7 +378,7 @@ export interface WhisperVadContext {
   detectSpeech(filePath: string, options?: VadOptions): Promise<VadSegment[]>
   detectSpeechFile(filePath: string, options?: VadOptions): Promise<VadSegment[]>
   detectSpeechData(
-    audioData: ArrayBuffer,
+    audioData: AudioData,
     options?: VadOptions,
   ): Promise<VadSegment[]>
   /** Create a stateful stream for live audio (see `WhisperVadStream`). */

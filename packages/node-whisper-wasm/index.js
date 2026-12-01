@@ -1123,6 +1123,7 @@ const createWhisperNodeApi = function (root) {
       this._id = id
       this._meta = meta
       this._released = false
+      this.dtw = meta.dtw === true
     }
 
     WorkerWhisperContextInstance.prototype._assertValid = function () {
@@ -1209,6 +1210,10 @@ const createWhisperNodeApi = function (root) {
 
       var model = await ensureModel(runtime, modelSource, 'whisper', options)
       var useFlashAttn = useGpu && options.useFlashAttn === true
+      // DTW token timestamps: alignment heads preset ('' = off), text layers of 'n-top-most'
+      var dtwAheadsPreset =
+        typeof options.dtwAheadsPreset === 'string' ? options.dtwAheadsPreset : ''
+      var dtwNTop = Number.isFinite(options.dtwNTop) ? Math.floor(options.dtwNTop) : -1
       var init
       try {
         init = unwrapWasmResult(
@@ -1216,6 +1221,8 @@ const createWhisperNodeApi = function (root) {
             model.virtualPath,
             useGpu,
             useFlashAttn,
+            dtwAheadsPreset,
+            dtwNTop,
           ),
         )
       } catch (error) {
@@ -1226,7 +1233,13 @@ const createWhisperNodeApi = function (root) {
         useGpu = false
         useFlashAttn = false
         init = unwrapWasmResult(
-          await runtime.__wasm_init_whisper(model.virtualPath, false, false),
+          await runtime.__wasm_init_whisper(
+            model.virtualPath,
+            false,
+            false,
+            dtwAheadsPreset,
+            dtwNTop,
+          ),
         )
       }
 
@@ -1235,6 +1248,7 @@ const createWhisperNodeApi = function (root) {
         wasmFilePath: model.virtualPath,
         useGpu: useGpu,
         useFlashAttn: useFlashAttn,
+        dtw: init.dtw === true,
         bytes: model.bytes,
         cacheHit: model.cacheHit,
         cacheStored: model.cacheStored,
@@ -1249,6 +1263,7 @@ const createWhisperNodeApi = function (root) {
       this._id = id
       this._meta = meta
       this._released = false
+      this.dtw = meta.dtw === true
     }
 
     WhisperContextInstance.prototype._assertValid = function () {

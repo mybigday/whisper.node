@@ -3,6 +3,7 @@
 #include "common.hpp"
 #include <atomic>
 #include <deque>
+#include <functional>
 #include <unordered_map>
 
 #ifdef NO_GPU_SUPPORT
@@ -28,6 +29,7 @@ private:
     // Instance methods
     Napi::Value GetSystemInfo(const Napi::CallbackInfo& info);
     Napi::Value GetModelInfo(const Napi::CallbackInfo& info);
+    Napi::Value GetDtw(const Napi::CallbackInfo& info);
     void ReleaseSync(const Napi::CallbackInfo& info);
     Napi::Value TranscribeFile(const Napi::CallbackInfo& info);
     Napi::Value TranscribeData(const Napi::CallbackInfo& info);
@@ -35,10 +37,17 @@ private:
     Napi::Value Bench(const Napi::CallbackInfo& info);
     Napi::Value Release(const Napi::CallbackInfo& info);
 
+    Napi::Value transcribe(
+        const Napi::CallbackInfo& info,
+        const char* expected,
+        const std::function<bool(std::vector<float>&)>& loadAudio);
+
     // Internal data
     std::string _info;
     Napi::ObjectReference _meta;
     WhisperSessionPtr _sess = nullptr;
+    // DTW token timestamps are computed (dtwAheadsPreset, off with flash attention)
+    bool _dtw = false;
 
     // Job tracking for cancellation
     std::atomic<int> _nextJobId{1};

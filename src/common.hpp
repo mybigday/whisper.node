@@ -1,6 +1,7 @@
 #pragma once
 
 #include <napi.h>
+#include <cstdint>
 #include <memory>
 #include <string>
 #include <vector>
@@ -12,6 +13,8 @@
 #include "whisper.h"
 #include "parakeet.h"
 #include "vad.h"
+#include "CpuPlacement.h"
+#include "transcribe.hpp"
 
 // Forward declarations
 struct whisper_context;
@@ -28,14 +31,39 @@ namespace whisper_utils {
     float getFloat(const Napi::Value& value, float defaultValue = 0.0f);
     bool getBool(const Napi::Value& value, bool defaultValue = false);
 
-    whisper_full_params createFullParamsFromOptions(const Napi::Object& options);
-    int getNProcessorsFromOptions(const Napi::Object& options);
+    // Options of one Whisper transcription
+    struct TranscribeConfig {
+        whisper_full_params params;
+        int nProcessors = 1;
+        // params.language / params.initial_prompt point into these once
+        // bindStrings() ran on the copy that is handed to whisper_full
+        std::string language;
+        std::string prompt;
+        // audioCtx: 'auto', resolved against the input length once it is known
+        bool audioCtxAuto = false;
+        bool includeTokens = false;
+        CpuParams cpu;
+
+        void bindStrings();
+    };
+
+    // Throws std::invalid_argument for an option value that cannot be used
+    TranscribeConfig createTranscribeConfig(const Napi::Object& options);
     vad_segment_params createVadParamsFromOptions(const Napi::Object& options);
     parakeet_full_params createParakeetParamsFromOptions(const Napi::Object& options);
-    Napi::Object createTranscribeResult(Napi::Env env, whisper_context* ctx, const std::string& text, bool aborted = false);
+
+    Napi::Array createSegmentsArray(Napi::Env env, const std::vector<SegmentData>& segments);
+    Napi::Object createTranscribeResult(Napi::Env env, const TranscribeResultData& data);
     Napi::Object createParakeetTranscribeResult(Napi::Env env, parakeet_context* ctx, bool aborted = false);
 
-    std::vector<float> convertAudioBufferToFloat(Napi::ArrayBuffer& buffer);
+    // TypeError message for a value readAudioData() does not take
+    constexpr const char* kExpectedAudioData = "Expected ArrayBuffer, Uint8Array, Int16Array or Float32Array";
+
+    // Raw 16 kHz mono audio from JS: signed 16-bit PCM as an ArrayBuffer /
+    // Uint8Array of its bytes or an Int16Array of samples, or a Float32Array of
+    // samples in -1..1. The samples are copied. False for any other value;
+    // throws std::runtime_error for PCM bytes that are not whole samples.
+    bool readAudioData(const Napi::Value& value, std::vector<float>& samples);
     std::vector<float> loadAudioFile(const std::string& filePath);
 }
 

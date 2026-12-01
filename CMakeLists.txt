@@ -74,6 +74,14 @@ if (WHISPER_NODE_WASM)
 
   if (WHISPER_NODE_WASM_THREADS)
     add_compile_options("-pthread")
+  else()
+    # whisper.cpp's CMake compiles every Emscripten build with -pthread. In this
+    # variant, which is linked without pthreads, ggml would then still try to
+    # start threads (__EMSCRIPTEN_PTHREADS__) and abort on any graph that does
+    # not ask for exactly one: the DTW alignment runs on ggml's default 4.
+    # Compile options follow CMAKE_<LANG>_FLAGS, so this cancels that flag and
+    # ggml takes its single-thread Emscripten path.
+    add_compile_options("-no-pthread")
   endif()
 
   add_subdirectory(${WHISPER_CPP_DIR} ${CMAKE_BINARY_DIR}/whisper.cpp)
@@ -113,6 +121,7 @@ if (WHISPER_NODE_WASM)
 
   add_executable(${WASM_TARGET}
     "src/wasm/emscripten.cpp"
+    "src/transcribe.cpp"
   )
 
   target_include_directories(${WASM_TARGET} PRIVATE
@@ -346,6 +355,10 @@ file(
     "src/addons.cc"
     "src/common.hpp"
     "src/common.cpp"
+    "src/CpuPlacement.h"
+    "src/CpuPlacement.cpp"
+    "src/transcribe.hpp"
+    "src/transcribe.cpp"
     "src/WhisperContext.cpp"
     "src/WhisperContext.h"
     "src/ParakeetContext.cpp"
@@ -382,6 +395,10 @@ endif()
 add_library(${PROJECT_NAME} SHARED ${SOURCE_FILES} ${CMAKE_JS_SRC})
 set_target_properties(${PROJECT_NAME} PROPERTIES PREFIX "" SUFFIX ".node")
 target_link_libraries(${PROJECT_NAME} ${CMAKE_JS_LIB} whisper parakeet vad ggml ${CMAKE_THREAD_LIBS_INIT})
+if (GGML_OPENMP_ENABLED)
+  # With OpenMP, cpu_mask places the OpenMP runtime's threads: see src/CpuPlacement.cpp
+  target_compile_definitions(${PROJECT_NAME} PRIVATE WHISPER_NODE_GGML_OPENMP)
+endif()
 
 add_custom_target(copy_assets ALL DEPENDS ${PROJECT_NAME})
 
@@ -420,6 +437,7 @@ if (GGML_HEXAGON)
     COMMAND ${CMAKE_COMMAND} -E copy ${HTP_LIBS_DIR}/libggml-htp-v75.so ${PLATFORM_BINARY_DIR}
     COMMAND ${CMAKE_COMMAND} -E copy ${HTP_LIBS_DIR}/libggml-htp-v79.so ${PLATFORM_BINARY_DIR}
     COMMAND ${CMAKE_COMMAND} -E copy ${HTP_LIBS_DIR}/libggml-htp-v81.so ${PLATFORM_BINARY_DIR}
+    COMMAND ${CMAKE_COMMAND} -E copy ${HTP_LIBS_DIR}/libggml-htp-v85.so ${PLATFORM_BINARY_DIR}
     COMMENT "Copying HTP libraries to bin folder"
   )
 endif()

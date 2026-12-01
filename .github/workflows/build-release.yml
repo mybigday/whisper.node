@@ -31,7 +31,7 @@ on:
         required: true
 
 env:
-  HEXAGON_SDK_VERSION: '6.4.0.2'
+  HEXAGON_SDK_VERSION: '6.7.0.0'
   # ggml wraps the compilers in ccache where it finds one. No cache is kept
   # between runs here, so that would only add a preprocessor run per file.
   CCACHE_DISABLE: '1'

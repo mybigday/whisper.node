@@ -169,6 +169,31 @@ describe('Parakeet transcription', () => {
     TEST_TIMEOUT,
   )
 
+  test(
+    'transcribeData should accept PCM16 bytes and float samples',
+    async () => {
+      const context = await initParakeet({
+        filePath: modelPath,
+        useGpu: false,
+      })
+
+      const audioBuffer = loadWavFile(SAMPLE_AUDIO_PATH)
+      const expected = (await context.transcribeData(audioBuffer).promise).result
+      expect(expected.length).toBeGreaterThan(0)
+
+      // A Buffer is a Uint8Array of the PCM16 bytes
+      const bytes = Buffer.from(audioBuffer)
+      expect((await context.transcribeData(bytes).promise).result).toBe(expected)
+      const floats = Float32Array.from(new Int16Array(audioBuffer), (v) => v / 32768)
+      expect((await context.transcribeData(floats).promise).result).toBe(expected)
+
+      expect(() => context.transcribeData('audio' as any)).toThrow('Expected ArrayBuffer')
+
+      await context.release()
+    },
+    TEST_TIMEOUT,
+  )
+
   test('should handle invalid audio data', async () => {
     const invalidBuffer = new ArrayBuffer(0) // Empty buffer
 
