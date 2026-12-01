@@ -29,6 +29,12 @@
       "sha256": "b9d506ce9ba056bf171b60e9dada06fb3d8bed5453a6399d0541960bf9b81659"
     },
     {
+      "component": "cuda_nvml_dev",
+      "version": "12.9.79",
+      "path": "cuda_nvml_dev/windows-x86_64/cuda_nvml_dev-windows-x86_64-12.9.79-archive.zip",
+      "sha256": "1894b70c5487a739c740929263fa3fbca80e53790647abc02b74eac024b97be8"
+    },
+    {
       "component": "libcublas",
       "version": "12.9.1.4",
       "path": "libcublas/windows-x86_64/libcublas-windows-x86_64-12.9.1.4-archive.zip",
