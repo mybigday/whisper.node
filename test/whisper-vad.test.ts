@@ -215,6 +215,24 @@ describe('Voice Activity Detection (VAD)', () => {
   )
 
   test(
+    'detectSpeechData should accept PCM16 bytes and float samples',
+    async () => {
+      const audioBuffer = loadWavFile(SAMPLE_AUDIO_PATH)
+      const context = await initWhisperVad({ filePath: vadModelPath })
+      const expected = await context.detectSpeechData(audioBuffer)
+      expect(expected.length).toBeGreaterThan(0)
+
+      expect(await context.detectSpeechData(Buffer.from(audioBuffer))).toEqual(expected)
+      const floats = Float32Array.from(new Int16Array(audioBuffer), (v) => v / 32768)
+      expect(await context.detectSpeechData(floats)).toEqual(expected)
+      expect(() => context.detectSpeechData('audio' as any)).toThrow('Expected ArrayBuffer')
+
+      await context.release()
+    },
+    TEST_TIMEOUT,
+  )
+
+  test(
     'release should let calls made before it finish',
     async () => {
       const audioBuffer = loadWavFile(SAMPLE_AUDIO_PATH)

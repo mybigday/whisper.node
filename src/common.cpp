@@ -3,7 +3,10 @@
 #include "common-whisper.h"
 #include <iostream>
 #include <cstdarg>
+#include <cstring>
+#include <stdexcept>
 #include <string>
+#include <utility>
 #include <vector>
 #include <algorithm>
 #include <thread>
@@ -195,8 +198,34 @@ bool getBool(const Napi::Value& value, bool defaultValue) {
     return defaultValue;
 }
 
-whisper_full_params createFullParamsFromOptions(const Napi::Object& options) {
-    whisper_full_params params = whisper_full_default_params(WHISPER_SAMPLING_GREEDY);
+void TranscribeConfig::bindStrings() {
+    if (!language.empty()) {
+        params.language = language.c_str();
+    }
+    if (!prompt.empty()) {
+        params.initial_prompt = prompt.c_str();
+    }
+}
+
+// audioCtx: a non-negative integer (0 = model default) or 'auto'
+static void parseAudioCtx(const Napi::Value& value, TranscribeConfig& config) {
+    if (value.IsUndefined() || value.IsNull()) {
+        return;
+    }
+    if (value.IsString() && value.As<Napi::String>().Utf8Value() == "auto") {
+        config.audioCtxAuto = true;
+        return;
+    }
+    if (value.IsNumber() && audioCtxFromNumber(value.As<Napi::Number>().DoubleValue(), config.params.audio_ctx)) {
+        return;
+    }
+    throw std::invalid_argument(kInvalidAudioCtx);
+}
+
+TranscribeConfig createTranscribeConfig(const Napi::Object& options) {
+    TranscribeConfig config;
+    whisper_full_params& params = config.params;
+    params = whisper_full_default_params(WHISPER_SAMPLING_GREEDY);
     const int hardware = static_cast<int>(std::thread::hardware_concurrency());
     params.n_threads = std::max(1, std::min(8, hardware == 0 ? 1 : hardware));
 
@@ -209,12 +238,20 @@ whisper_full_params createFullParamsFromOptions(const Napi::Object& options) {
             params.translate = value.As<Napi::Boolean>().Value();
         } else if (key == "maxThreads" && value.IsNumber()) {
             params.n_threads = value.As<Napi::Number>().Int32Value();
+        } else if (key == "nProcessors" && value.IsNumber()) {
+            config.nProcessors = std::max(1, value.As<Napi::Number>().Int32Value());
         } else if (key == "maxContext" && value.IsNumber()) {
             params.n_max_text_ctx = value.As<Napi::Number>().Int32Value();
         } else if (key == "maxLen" && value.IsNumber()) {
             params.max_len = value.As<Napi::Number>().Int32Value();
+        } else if (key == "maxTokens" && value.IsNumber()) {
+            params.max_tokens = std::max(0, value.As<Napi::Number>().Int32Value());
+        } else if (key == "singleSegment" && value.IsBoolean()) {
+            params.single_segment = value.As<Napi::Boolean>().Value();
         } else if (key == "tokenTimestamps" && value.IsBoolean()) {
             params.token_timestamps = value.As<Napi::Boolean>().Value();
+        } else if (key == "includeTokens" && value.IsBoolean()) {
+            config.includeTokens = value.As<Napi::Boolean>().Value();
         } else if (key == "tdrzEnable" && value.IsBoolean()) {
             params.tdrz_enable = value.As<Napi::Boolean>().Value();
         } else if (key == "wordThold" && value.IsNumber()) {
@@ -223,6 +260,8 @@ whisper_full_params createFullParamsFromOptions(const Napi::Object& options) {
             params.offset_ms = value.As<Napi::Number>().Int32Value();
         } else if (key == "duration" && value.IsNumber()) {
             params.duration_ms = value.As<Napi::Number>().Int32Value();
+        } else if (key == "audioCtx") {
+            parseAudioCtx(value, config);
         } else if (key == "temperature" && value.IsNumber()) {
             params.temperature = value.As<Napi::Number>().FloatValue();
         } else if (key == "temperatureInc" && value.IsNumber()) {
@@ -236,20 +275,39 @@ whisper_full_params createFullParamsFromOptions(const Napi::Object& options) {
             }
         } else if (key == "bestOf" && value.IsNumber()) {
             params.greedy.best_of = value.As<Napi::Number>().Int32Value();
+        } else if (key == "noSpeechThold" && value.IsNumber()) {
+            params.no_speech_thold = value.As<Napi::Number>().FloatValue();
+        } else if (key == "logprobThold" && value.IsNumber()) {
+            params.logprob_thold = value.As<Napi::Number>().FloatValue();
+        } else if (key == "entropyThold" && value.IsNumber()) {
+            params.entropy_thold = value.As<Napi::Number>().FloatValue();
+        } else if (key == "suppressBlank" && value.IsBoolean()) {
+            params.suppress_blank = value.As<Napi::Boolean>().Value();
+        } else if (key == "suppressNst" && value.IsBoolean()) {
+            params.suppress_nst = value.As<Napi::Boolean>().Value();
+        } else if (key == "language" && value.IsString()) {
+            config.language = value.As<Napi::String>().Utf8Value();
+        } else if (key == "prompt" && value.IsString()) {
+            config.prompt = value.As<Napi::String>().Utf8Value();
+        } else if (key == "cpu_mask" && value.IsString()) {
+            // Same option names and mask syntax as llama.node. Only parsed here:
+            // the threadpool is created on the job thread, which ggml pins too.
+            const std::string cpuMask = value.As<Napi::String>().Utf8Value();
+            if (!parseCpuMask(cpuMask, config.cpu.mask)) {
+                throw std::invalid_argument("Invalid cpu_mask: " + cpuMask);
+            }
+        } else if (key == "cpu_strict" && value.IsBoolean()) {
+            config.cpu.strict = value.As<Napi::Boolean>().Value();
         }
-        // Note: language and prompt are handled in WhisperContext.cpp to ensure string lifetime
     }
 
-    return params;
-}
-
-int getNProcessorsFromOptions(const Napi::Object& options) {
-    auto value = options.Get("nProcessors");
-    if (value.IsNumber()) {
-        return value.As<Napi::Number>().Int32Value();
+    if (config.cpu.hasMask() && config.nProcessors > 1) {
+        // Only the calling thread's chunk could use the pool; the other
+        // processors' threads would inherit its pinning instead.
+        throw std::invalid_argument("cpu_mask is not supported with nProcessors > 1");
     }
-    // Default to 1 processor (no parallelization)
-    return 1;
+
+    return config;
 }
 
 vad_segment_params createVadParamsFromOptions(const Napi::Object& options) {
@@ -304,30 +362,50 @@ parakeet_full_params createParakeetParamsFromOptions(const Napi::Object& options
     return params;
 }
 
-Napi::Object createTranscribeResult(Napi::Env env, whisper_context* ctx, const std::string& text, bool aborted) {
-    auto result = Napi::Object::New(env);
-    result.Set("result", text);
-    result.Set("isAborted", aborted);
-
-    if (ctx) {
-        auto languageId = whisper_full_lang_id(ctx);
-        result.Set("language", whisper_lang_str(languageId));
-    }
-
-    // Create segments array (for an aborted job: the segments decoded so far)
-    auto segments = Napi::Array::New(env);
-    if (ctx) {
-        int n_segments = whisper_full_n_segments(ctx);
-        for (int i = 0; i < n_segments; i++) {
-            auto segment = Napi::Object::New(env);
-            segment.Set("text", whisper_full_get_segment_text(ctx, i));
-            segment.Set("t0", whisper_full_get_segment_t0(ctx, i) * 10); // Convert to milliseconds
-            segment.Set("t1", whisper_full_get_segment_t1(ctx, i) * 10); // Convert to milliseconds
-            segments.Set(i, segment);
+// Texts are raw token bytes and may hold malformed UTF-8 (a segment cut inside
+// a character): V8 replaces it with U+FFFD when it creates the string.
+Napi::Array createSegmentsArray(Napi::Env env, const std::vector<SegmentData>& segments) {
+    auto array = Napi::Array::New(env, segments.size());
+    for (size_t i = 0; i < segments.size(); i++) {
+        const SegmentData& segment = segments[i];
+        auto item = Napi::Object::New(env);
+        item.Set("text", Napi::String::New(env, segment.text));
+        item.Set("t0", Napi::Number::New(env, static_cast<double>(segment.t0)));
+        item.Set("t1", Napi::Number::New(env, static_cast<double>(segment.t1)));
+        item.Set("noSpeechProb", Napi::Number::New(env, segment.noSpeechProb));
+        item.Set("avgLogprob", Napi::Number::New(env, segment.avgLogprob));
+        if (segment.hasTokens) {
+            auto tokens = Napi::Array::New(env, segment.tokens.size());
+            for (size_t t = 0; t < segment.tokens.size(); t++) {
+                const TokenData& token = segment.tokens[t];
+                auto tokenItem = Napi::Object::New(env);
+                tokenItem.Set("id", Napi::Number::New(env, token.id));
+                tokenItem.Set("text", Napi::String::New(env, token.text));
+                tokenItem.Set("p", Napi::Number::New(env, token.p));
+                tokenItem.Set("plog", Napi::Number::New(env, token.plog));
+                tokenItem.Set("t0", Napi::Number::New(env, static_cast<double>(token.t0)));
+                tokenItem.Set("t1", Napi::Number::New(env, static_cast<double>(token.t1)));
+                tokenItem.Set("tDtw", Napi::Number::New(env, static_cast<double>(token.tDtw)));
+                tokens.Set(static_cast<uint32_t>(t), tokenItem);
+            }
+            item.Set("tokens", tokens);
         }
+        array.Set(static_cast<uint32_t>(i), item);
     }
-    result.Set("segments", segments);
+    return array;
+}
 
+Napi::Object createTranscribeResult(Napi::Env env, const TranscribeResultData& data) {
+    auto result = Napi::Object::New(env);
+    result.Set("result", Napi::String::New(env, data.result));
+    result.Set("isAborted", data.isAborted);
+    if (!data.language.empty()) {
+        result.Set("language", data.language);
+    }
+    if (data.languageProb >= 0.0f) {
+        result.Set("languageProb", Napi::Number::New(env, data.languageProb));
+    }
+    result.Set("segments", createSegmentsArray(env, data.segments));
     return result;
 }
 
@@ -358,25 +436,56 @@ Napi::Object createParakeetTranscribeResult(Napi::Env env, parakeet_context* ctx
     return result;
 }
 
-std::vector<float> convertAudioBufferToFloat(Napi::ArrayBuffer& buffer) {
-    uint8_t* data = static_cast<uint8_t*>(buffer.Data());
-    size_t size = buffer.ByteLength();
-
-    // Assume 16-bit PCM audio data
+// Signed 16-bit PCM bytes to float samples. The bytes may sit at any offset
+// (a view into a larger buffer), so samples are not read through an int16_t*.
+static std::vector<float> pcm16ToFloat(const uint8_t* data, size_t size) {
     if (size % 2 != 0) {
         throw std::runtime_error("Audio buffer size must be even for 16-bit PCM");
     }
 
-    size_t numSamples = size / 2;
+    const size_t numSamples = size / 2;
     std::vector<float> audioData(numSamples);
-
-    // Convert 16-bit PCM to float32
-    int16_t* pcmData = reinterpret_cast<int16_t*>(data);
     for (size_t i = 0; i < numSamples; i++) {
-        audioData[i] = static_cast<float>(pcmData[i]) / 32768.0f;
+        int16_t sample;
+        std::memcpy(&sample, data + i * 2, sizeof(sample));
+        audioData[i] = static_cast<float>(sample) / 32768.0f;
     }
 
     return audioData;
+}
+
+bool readAudioData(const Napi::Value& value, std::vector<float>& samples) {
+    if (value.IsArrayBuffer()) {
+        auto buffer = value.As<Napi::ArrayBuffer>();
+        samples = pcm16ToFloat(static_cast<const uint8_t*>(buffer.Data()), buffer.ByteLength());
+        return true;
+    }
+    if (!value.IsTypedArray()) {
+        return false;
+    }
+
+    napi_typedarray_type type;
+    size_t length = 0;  // elements
+    void* data = nullptr;  // start of the view, whatever buffer backs it
+    if (napi_get_typedarray_info(value.Env(), value, &type, &length, &data, nullptr, nullptr) != napi_ok) {
+        return false;
+    }
+    switch (type) {
+        case napi_float32_array:
+            samples.resize(length);
+            if (length > 0) {
+                std::memcpy(samples.data(), data, length * sizeof(float));
+            }
+            return true;
+        case napi_uint8_array:
+            samples = pcm16ToFloat(static_cast<const uint8_t*>(data), length);
+            return true;
+        case napi_int16_array:
+            samples = pcm16ToFloat(static_cast<const uint8_t*>(data), length * sizeof(int16_t));
+            return true;
+        default:
+            return false;
+    }
 }
 
 std::vector<float> loadAudioFile(const std::string& filePath) {

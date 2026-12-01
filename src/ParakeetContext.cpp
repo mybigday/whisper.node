@@ -281,12 +281,11 @@ Napi::Value ParakeetContext::TranscribeFile(const Napi::CallbackInfo& info) {
 Napi::Value ParakeetContext::TranscribeData(const Napi::CallbackInfo& info) {
     Napi::Env env = info.Env();
 
-    if (info.Length() < 1 || !info[0].IsArrayBuffer()) {
-        Napi::TypeError::New(env, "Expected ArrayBuffer").ThrowAsJavaScriptException();
+    if (info.Length() < 1) {
+        Napi::TypeError::New(env, whisper_utils::kExpectedAudioData).ThrowAsJavaScriptException();
         return env.Null();
     }
 
-    auto audioBuffer = info[0].As<Napi::ArrayBuffer>();
     auto options = info.Length() >= 2 && info[1].IsObject() ?
         info[1].As<Napi::Object>() : Napi::Object::New(env);
 
@@ -302,8 +301,13 @@ Napi::Value ParakeetContext::TranscribeData(const Napi::CallbackInfo& info) {
     auto deferred = Napi::Promise::Deferred::New(env);
 
     try {
-        // Convert ArrayBuffer to float array
-        std::vector<float> audioData = whisper_utils::convertAudioBufferToFloat(audioBuffer);
+        // PCM16 bytes / samples or float samples to a float array
+        std::vector<float> audioData;
+        if (!whisper_utils::readAudioData(info[0], audioData)) {
+            unregisterJob(jobId);
+            Napi::TypeError::New(env, whisper_utils::kExpectedAudioData).ThrowAsJavaScriptException();
+            return env.Null();
+        }
 
         // Create parameters
         parakeet_full_params params = whisper_utils::createParakeetParamsFromOptions(options);

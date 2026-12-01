@@ -1,8 +1,31 @@
+/** Alignment heads for DTW token timestamps: the model the context loads, or `n-top-most` */
+export type DtwAheadsPreset =
+  | 'tiny.en'
+  | 'tiny'
+  | 'base.en'
+  | 'base'
+  | 'small.en'
+  | 'small'
+  | 'medium.en'
+  | 'medium'
+  | 'large-v1'
+  | 'large-v2'
+  | 'large-v3'
+  | 'large-v3-turbo'
+  | 'n-top-most'
+
 export interface NativeContextOptions {
   filePath: string
   modelUrl?: string
   useFlashAttn?: boolean
   useGpu?: boolean
+  /**
+   * Compute DTW-aligned token timestamps (`tokens[].tDtw` with `includeTokens`) with the
+   * alignment heads of this model. Not available with flash attention: see `WhisperContext.dtw`.
+   */
+  dtwAheadsPreset?: DtwAheadsPreset
+  /** Text layers used by the `n-top-most` preset (Default: all) */
+  dtwNTop?: number
   maxModelBytes?: number
   cacheModel?: boolean
   modelCacheName?: string
@@ -34,9 +57,14 @@ export interface NativeParakeetContextOptions {
 }
 
 export interface TranscribeOptions {
+  /** Spoken language code, or 'auto' to detect it (Default: 'en') */
   language?: string
   translate?: boolean
   maxThreads?: number
+  /** Accepted for compatibility with the native builds, ignored in the browser */
+  cpu_mask?: string
+  /** Accepted for compatibility with the native builds, ignored in the browser */
+  cpu_strict?: boolean
   maxContext?: number
   maxLen?: number
   tokenTimestamps?: boolean
@@ -44,12 +72,28 @@ export interface TranscribeOptions {
   wordThold?: number
   offset?: number
   duration?: number
+  /**
+   * Encoder audio context size: a non-negative integer (0 = model default, at most the
+   * model's audio context, 1500 for stock models), or 'auto' to fit it to the input length
+   */
+  audioCtx?: number | 'auto'
   temperature?: number
   temperatureInc?: number
   beamSize?: number
   bestOf?: number
+  /** Maximum number of text tokens per segment, 0 for no limit (Default: 0) */
+  maxTokens?: number
+  /** One segment per 30-second decoding window (Default: false) */
+  singleSegment?: boolean
+  noSpeechThold?: number
+  logprobThold?: number
+  entropyThold?: number
+  suppressBlank?: boolean
+  suppressNst?: boolean
   prompt?: string
   nProcessors?: number
+  /** Add each segment's text tokens (`segments[].tokens`) to the result (Default: false) */
+  includeTokens?: boolean
   onProgress?: (progress: number) => void
   onNewSegments?: (result: TranscribeNewSegmentsResult) => void
 }
@@ -61,13 +105,36 @@ export interface TranscribeNewSegmentsResult {
   segments: TranscribeResult['segments']
 }
 
+/** A text token of a Whisper result (special and timestamp tokens are left out) */
+export interface TranscribeToken {
+  id: number
+  /** A character split across tokens comes with the token that completes it */
+  text: string
+  p: number
+  plog: number
+  /** Start / end in ms with `tokenTimestamps`, else -1 */
+  t0: number
+  t1: number
+  /** DTW-aligned time in ms when the context uses DTW (`dtwAheadsPreset`), else -1 */
+  tDtw: number
+}
+
 export interface TranscribeResult {
   language?: string
+  /** Whisper: probability of the language when it was auto-detected (`language: 'auto'`) */
+  languageProb?: number
   result: string
+  /** Segments, t0 / t1 in ms */
   segments: Array<{
     text: string
     t0: number
     t1: number
+    /** Whisper: probability that the segment's audio window has no speech */
+    noSpeechProb?: number
+    /** Whisper: mean log probability of the segment's text tokens */
+    avgLogprob?: number
+    /** Whisper with `includeTokens` */
+    tokens?: TranscribeToken[]
   }>
   isAborted: boolean
 }
@@ -121,6 +188,8 @@ export interface BenchResult {
 }
 
 export interface WhisperContext {
+  /** Whether DTW token timestamps are computed (`dtwAheadsPreset`, off with flash attention) */
+  readonly dtw: boolean
   transcribe(
     filePath: string,
     options?: TranscribeOptions,

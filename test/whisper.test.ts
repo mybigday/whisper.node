@@ -1,4 +1,5 @@
 import fs from 'fs'
+import os from 'os'
 import path from 'path'
 import {
   initWhisper,
@@ -48,6 +49,21 @@ function loadWavFile(filePath: string) {
     audioData.byteOffset,
     audioData.byteOffset + audioData.byteLength,
   )
+}
+
+// The PCM16 samples of a WAV file (its "data" chunk), as a view into the file's bytes
+function loadWavPcm(filePath: string) {
+  const buffer = fs.readFileSync(filePath)
+  let offset = 12 // RIFF header
+  while (offset + 8 <= buffer.length) {
+    const id = buffer.toString('ascii', offset, offset + 4)
+    const size = buffer.readUInt32LE(offset + 4)
+    if (id === 'data') {
+      return buffer.subarray(offset + 8, offset + 8 + size)
+    }
+    offset += 8 + size + (size % 2)
+  }
+  throw new Error(`No data chunk in ${filePath}`)
 }
 
 // Resolves true if the promise settles (either way) within `ms`, false otherwise
@@ -453,5 +469,330 @@ describe('Whisper transcription', () => {
       await released
     },
     STOP_TEST_TIMEOUT,
+  )
+})
+
+describe('Whisper transcribe options and results', () => {
+  const modelPath = path.join(__dirname, 'models/ggml-tiny.en.bin')
+  // 11 s of speech: 176000 samples
+  const pcm = loadWavPcm(SAMPLE_AUDIO_PATH)
+
+  test(
+    'transcribeData should accept PCM16 bytes, PCM16 samples and float samples',
+    async () => {
+      const context = await initWhisper({ filePath: modelPath, useGpu: false })
+      const transcribe = async (audio: Parameters<typeof context.transcribeData>[0]) =>
+        (await context.transcribeData(audio, { language: 'en' }).promise).result
+
+      const arrayBuffer = pcm.buffer.slice(pcm.byteOffset, pcm.byteOffset + pcm.byteLength)
+      const expected = await transcribe(arrayBuffer as ArrayBuffer)
+      expect(expected.toLowerCase()).toContain('country')
+
+      // A Buffer, at an odd offset of its ArrayBuffer
+      const shifted = Buffer.concat([Buffer.alloc(1), pcm]).subarray(1)
+      expect(shifted.byteOffset % 2).toBe(1)
+      expect(await transcribe(shifted)).toBe(expected)
+
+      const samples = new Int16Array(arrayBuffer)
+      expect(await transcribe(samples)).toBe(expected)
+      expect(await transcribe(Float32Array.from(samples, (v) => v / 32768))).toBe(expected)
+
+      await context.release()
+    },
+    TEST_TIMEOUT,
+  )
+
+  test(
+    'transcribeData should reject values that are not audio',
+    async () => {
+      const context = await initWhisper({ filePath: modelPath, useGpu: false })
+
+      const expected = 'Expected ArrayBuffer, Uint8Array, Int16Array or Float32Array'
+      expect(() => context.transcribeData('audio' as any)).toThrow(expected)
+      expect(() => context.transcribeData(new Float64Array(4) as any)).toThrow(expected)
+      // PCM16 bytes that are not whole samples
+      await expect(context.transcribeData(new Uint8Array(3)).promise).rejects.toThrow('must be even')
+
+      await context.release()
+    },
+    TEST_TIMEOUT,
+  )
+
+  test(
+    'segments should carry decode quality signals, and tokens with includeTokens',
+    async () => {
+      const context = await initWhisper({ filePath: modelPath, useGpu: false })
+      expect(context.dtw).toBe(false)
+
+      const plain = await context.transcribeData(pcm, { language: 'en' }).promise
+      expect(plain.segments.length).toBeGreaterThan(0)
+      plain.segments.forEach((segment) => {
+        expect(segment.noSpeechProb).toBeGreaterThanOrEqual(0)
+        expect(segment.noSpeechProb).toBeLessThanOrEqual(1)
+        expect(segment.avgLogprob).toBeLessThan(0)
+        expect(segment.tokens).toBeUndefined()
+      })
+      // Only reported when the language was detected
+      expect(plain.languageProb).toBeUndefined()
+
+      const withTokens = await context.transcribeData(pcm, {
+        language: 'en',
+        includeTokens: true,
+      }).promise
+      expect(withTokens.result).toBe(plain.result)
+      withTokens.segments.forEach((segment) => {
+        const tokens = segment.tokens!
+        expect(tokens.length).toBeGreaterThan(0)
+        expect(tokens.map((token) => token.text).join('')).toBe(segment.text)
+        const plogSum = tokens.reduce((sum, token) => sum + token.plog, 0)
+        expect(segment.avgLogprob).toBeCloseTo(plogSum / tokens.length, 4)
+        tokens.forEach((token) => {
+          expect(Number.isInteger(token.id)).toBe(true)
+          expect(token.p).toBeGreaterThan(0)
+          expect(token.p).toBeLessThanOrEqual(1)
+          expect(token.plog).toBeLessThanOrEqual(0)
+          // No token timestamps asked for, no DTW on the context
+          expect(token.t0).toBe(-1)
+          expect(token.t1).toBe(-1)
+          expect(token.tDtw).toBe(-1)
+        })
+      })
+
+      const withTimes = await context.transcribeData(pcm, {
+        language: 'en',
+        includeTokens: true,
+        tokenTimestamps: true,
+      }).promise
+      const audioMs = (pcm.byteLength / 2 / 16000) * 1000
+      withTimes.segments.forEach((segment) => {
+        segment.tokens!.forEach((token) => {
+          // ms, as the segment times
+          expect(token.t0).toBeGreaterThanOrEqual(0)
+          expect(token.t1).toBeGreaterThanOrEqual(token.t0)
+          expect(token.t1).toBeLessThanOrEqual(audioMs)
+          expect(token.tDtw).toBe(-1)
+        })
+      })
+
+      await context.release()
+    },
+    TEST_TIMEOUT,
+  )
+
+  test(
+    'onNewSegments should report the segments of the result',
+    async () => {
+      const context = await initWhisper({ filePath: modelPath, useGpu: false })
+
+      const updates: any[] = []
+      const result = await context.transcribeData(pcm, {
+        language: 'en',
+        includeTokens: true,
+        tokenTimestamps: true,
+        onNewSegments: (update) => updates.push(update),
+      }).promise
+
+      expect(updates.length).toBeGreaterThan(0)
+      expect(updates.flatMap((update) => update.segments)).toEqual(result.segments)
+      expect(updates.map((update) => update.result).join('')).toBe(result.result)
+      expect(updates[updates.length - 1].totalNNew).toBe(result.segments.length)
+
+      await context.release()
+    },
+    TEST_TIMEOUT,
+  )
+
+  test(
+    'should compute DTW token timestamps with dtwAheadsPreset',
+    async () => {
+      const context = await initWhisper({
+        filePath: modelPath,
+        useGpu: false,
+        dtwAheadsPreset: 'tiny.en',
+      })
+      expect(context.dtw).toBe(true)
+      expect(context.getModelInfo()).toMatchObject({ dtw: true })
+
+      const updates: any[] = []
+      const result = await context.transcribeData(pcm, {
+        language: 'en',
+        includeTokens: true,
+        onNewSegments: (update) => updates.push(update),
+      }).promise
+      expect(result.result.toLowerCase()).toContain('country')
+
+      const audioMs = (pcm.byteLength / 2 / 16000) * 1000
+      const times = result.segments.flatMap((segment) => segment.tokens!.map((token) => token.tDtw))
+      expect(times.length).toBeGreaterThan(10)
+      times.forEach((time, index) => {
+        expect(time).toBeGreaterThanOrEqual(0)
+        expect(time).toBeLessThanOrEqual(audioMs)
+        // The alignment only moves forward
+        if (index > 0) expect(time).toBeGreaterThanOrEqual(times[index - 1])
+      })
+      // With DTW the segments are reported once aligned
+      expect(updates.flatMap((update) => update.segments)).toEqual(result.segments)
+
+      await context.release()
+
+      // All heads of the top text layers, for models without a preset
+      const nTopMost = await initWhisper({
+        filePath: modelPath,
+        useGpu: false,
+        dtwAheadsPreset: 'n-top-most',
+        dtwNTop: 2,
+      })
+      expect(nTopMost.dtw).toBe(true)
+      const aligned = await nTopMost.transcribeData(pcm, {
+        language: 'en',
+        includeTokens: true,
+      }).promise
+      aligned.segments.forEach((segment) => {
+        segment.tokens!.forEach((token) => expect(token.tDtw).toBeGreaterThanOrEqual(0))
+      })
+      await nTopMost.release()
+    },
+    TEST_TIMEOUT,
+  )
+
+  test(
+    'should turn DTW off with flash attention and reject an unknown preset',
+    async () => {
+      const context = await initWhisper({
+        filePath: modelPath,
+        useGpu: false,
+        useFlashAttn: true,
+        dtwAheadsPreset: 'tiny.en',
+      })
+      expect(context.dtw).toBe(false)
+      const result = await context.transcribeData(pcm, {
+        language: 'en',
+        includeTokens: true,
+      }).promise
+      result.segments.forEach((segment) => {
+        segment.tokens!.forEach((token) => expect(token.tDtw).toBe(-1))
+      })
+      await context.release()
+
+      await expect(
+        initWhisper({ filePath: modelPath, useGpu: false, dtwAheadsPreset: 'nope' as any }),
+      ).rejects.toThrow('Unknown dtwAheadsPreset: nope')
+    },
+    TEST_TIMEOUT,
+  )
+
+  test(
+    'should apply audioCtx (number or auto) and reject invalid values',
+    async () => {
+      const context = await initWhisper({ filePath: modelPath, useGpu: false })
+      const transcribe = async (options: Parameters<typeof context.transcribeData>[1]) =>
+        (await context.transcribeData(pcm, { language: 'en', ...options }).promise).result
+
+      const full = await transcribe({})
+      expect(await transcribe({ audioCtx: 0 })).toBe(full)
+      // A context of 64 positions only covers the first 1.28 s
+      expect(await transcribe({ audioCtx: 64 })).not.toBe(full)
+
+      // 'auto' fits the input: ceil(176000 / 320) + 100 positions, aligned to 64
+      const fitted = await transcribe({ audioCtx: 704 })
+      expect(fitted.toLowerCase()).toContain('country')
+      expect(await transcribe({ audioCtx: 'auto' })).toBe(fitted)
+      // After `duration`: 100 + 100 positions, at least 256
+      expect(await transcribe({ audioCtx: 'auto', duration: 2000 })).toBe(
+        await transcribe({ audioCtx: 256, duration: 2000 }),
+      )
+
+      for (const audioCtx of [-1, 1.5, Infinity, 'full', true]) {
+        await expect(
+          context.transcribeData(pcm, { audioCtx: audioCtx as any }).promise,
+        ).rejects.toThrow("audioCtx must be a non-negative integer or 'auto'")
+      }
+      await expect(context.transcribeData(pcm, { audioCtx: 1501 }).promise).rejects.toThrow(
+        "audioCtx must not exceed the model's audio context (1500)",
+      )
+
+      await context.release()
+    },
+    TEST_TIMEOUT,
+  )
+
+  test(
+    'should apply the decoding controls',
+    async () => {
+      const context = await initWhisper({ filePath: modelPath, useGpu: false })
+      const transcribe = (options: Parameters<typeof context.transcribeData>[1]) =>
+        context.transcribeData(pcm, { language: 'en', ...options }).promise
+
+      const full = await transcribe({})
+      expect(full.segments.length).toBeGreaterThan(1)
+
+      const single = await transcribe({ singleSegment: true })
+      expect(single.segments).toHaveLength(1)
+      expect(single.result).toBe(full.result)
+
+      const capped = await transcribe({ singleSegment: true, maxTokens: 4, includeTokens: true })
+      expect(capped.segments).toHaveLength(1)
+      expect(capped.segments[0].tokens!.length).toBeLessThanOrEqual(4)
+      expect(full.result.startsWith(capped.result)).toBe(true)
+      expect(capped.result.length).toBeLessThan(full.result.length)
+
+      // Every window counts as silence: above the no-speech threshold, below the logprob one
+      const silence = await transcribe({ noSpeechThold: 0, logprobThold: 0 })
+      expect(silence.segments).toHaveLength(0)
+      expect(silence.result).toBe('')
+
+      const relaxed = await transcribe({ suppressBlank: false, suppressNst: true, entropyThold: 0 })
+      expect(relaxed.result.toLowerCase()).toContain('country')
+
+      await context.release()
+    },
+    TEST_TIMEOUT,
+  )
+
+  test(
+    'should report languageProb when the language is auto-detected',
+    async () => {
+      const context = await initWhisper({ filePath: modelPath, useGpu: false })
+
+      const result = await context.transcribeData(pcm, { language: 'auto' }).promise
+      expect(typeof result.language).toBe('string')
+      expect(result.languageProb).toBeGreaterThan(0)
+      expect(result.languageProb).toBeLessThanOrEqual(1)
+
+      await context.release()
+    },
+    TEST_TIMEOUT,
+  )
+
+  test(
+    'should validate cpu_mask and transcribe on the given CPUs',
+    async () => {
+      const context = await initWhisper({ filePath: modelPath, useGpu: false })
+      const transcribe = async (options: Parameters<typeof context.transcribeData>[1]) =>
+        (await context.transcribeData(pcm, { language: 'en', ...options }).promise).result
+
+      await expect(context.transcribeData(pcm, { cpu_mask: '0xZZ' }).promise).rejects.toThrow(
+        'Invalid cpu_mask: 0xZZ',
+      )
+      await expect(
+        context.transcribeData(pcm, { cpu_mask: '0x1', nProcessors: 2 }).promise,
+      ).rejects.toThrow('cpu_mask is not supported with nProcessors > 1')
+
+      // As many threads as CPUs in the mask: ggml's compute threads busy-wait,
+      // more of them than CPUs would take orders of magnitude longer.
+      // (The mask is ignored on macOS, which has no thread affinity.)
+      const twoCpus = os.cpus().length >= 2
+      const maxThreads = twoCpus ? 2 : 1
+      const cpu_mask = twoCpus ? '0x3' : '0x1'
+      const expected = await transcribe({ maxThreads })
+      expect(await transcribe({ maxThreads, cpu_mask })).toBe(expected)
+      expect(await transcribe({ maxThreads, cpu_mask, cpu_strict: true })).toBe(expected)
+      expect(await transcribe({ maxThreads: 1, cpu_mask: '1' })).toBe(expected)
+      // Jobs without a mask are not affected by the ones before
+      expect(await transcribe({ maxThreads })).toBe(expected)
+
+      await context.release()
+    },
+    TEST_TIMEOUT,
   )
 })
