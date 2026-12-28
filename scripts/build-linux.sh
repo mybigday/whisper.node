@@ -35,20 +35,25 @@ fi
 
 
 if [ $ARCH == "x86_64" ]; then
+  # GGML_NATIVE is on by default and compiles for the CPU of the build machine
+  # (-march=native). A package has to run on other CPUs: with it off, ggml
+  # targets AVX2, FMA, F16C and BMI2. See scripts/check-linux-x64-cpu.sh.
+
   # default
   if [ $TARGET == "all" ] || [ $TARGET == "default" ]; then
-    npx cmake-js rebuild -C --CDTO_PACKAGE=ON --CDCLANG_USE_GOMP=ON
+    npx cmake-js rebuild -C --CDTO_PACKAGE=ON --CDCLANG_USE_GOMP=ON --CDGGML_NATIVE=OFF
   fi
 
   # vulkan
   if [ $TARGET == "all" ] || [ $TARGET == "vulkan" ]; then
-    npx cmake-js rebuild -C --CDTO_PACKAGE=ON  --CDCLANG_USE_GOMP=ON --CDGGML_VULKAN=1 --CDVARIANT=vulkan
+    npx cmake-js rebuild -C --CDTO_PACKAGE=ON --CDCLANG_USE_GOMP=ON --CDGGML_NATIVE=OFF --CDGGML_VULKAN=1 --CDVARIANT=vulkan
   fi
 
   # cuda
   if [ $TARGET == "all" ] || [ $TARGET == "cuda" ]; then
     npx cmake-js rebuild -C --CDTO_PACKAGE=ON "${CUDA_ARGS[@]}" \
       --CDCLANG_USE_GOMP=ON \
+      --CDGGML_NATIVE=OFF \
       --CDGGML_CUDA=1 \
       --CDVARIANT=cuda \
       --CDCMAKE_CUDA_ARCHITECTURES=89 # > GeForce RTX 40 series

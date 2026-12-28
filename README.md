@@ -23,6 +23,7 @@ An another Node binding of [whisper.cpp](https://github.com/ggml-org/whisper.cpp
   - GPU acceleration via Vulkan
   - GPU acceleration via CUDA
   - NPU acceleration via Qualcomm Hexagon (arm64 Snapdragon, experimental)
+  - The x86_64 packages need a CPU with AVX2, FMA, F16C and BMI2 (Intel Haswell, AMD Zen or newer). Some Celeron, Pentium and Atom CPUs do not have them
 - Web
   - WASM
   - Optional WebGPU through `ggml-webgpu` when the WASM package is built with `GGML_WEBGPU=ON`

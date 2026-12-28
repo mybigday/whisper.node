@@ -189,6 +189,9 @@ jobs:
         run: |
           bash ./scripts/prepare-linux.sh -a ${{ matrix.arch }} -t ${{ matrix.target }}
           bash ./scripts/build-linux.sh -a ${{ matrix.arch }} -t ${{ matrix.target }}
+      - name: Check CPU requirements (Linux x64)
+        if: steps.run.outputs.should-run == 'true' && startsWith(matrix.package, 'node-whisper-linux-x64') && !matrix.cuda-shard
+        run: bash ./scripts/check-linux-x64-cpu.sh packages/${{ matrix.package }}/index.node
       - name: Prepare & build (macOS)
         if: steps.run.outputs.should-run == 'true' && runner.os == 'macOS'
         run: |

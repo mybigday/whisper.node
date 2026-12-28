@@ -99,8 +99,11 @@ if ($target -eq "all" -or $target -eq "cuda") {
     $cudaArgs.add("--CDWHISPER_NODE_CUDA_OBJECTS_DIR=$(Resolve-Path $cudaObjects)")
   }
 
+  # GGML_NATIVE is on by default without a toolchain file (cl) and compiles for
+  # the CPU of the build machine, e.g. /arch:AVX512; off, ggml targets AVX2
   npx cmake-js rebuild -C -a $arch $cmakeArgs $cudaArgs `
     --CDVARIANT=cuda `
+    --CDGGML_NATIVE=OFF `
     --CDGGML_CUDA=1 `
     --CDGGML_CUDA_F16=1 `
     --CDCMAKE_CUDA_ARCHITECTURES="86;89;120" # See: https://developer.nvidia.com/cuda-gpus
